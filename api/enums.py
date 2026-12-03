@@ -181,6 +181,9 @@ class OrganizationConfigurationKey(Enum):
         "ORGANIZATION_BOOTSTRAP"  # Single-winner lease for post-signup provisioning
     )
     MPS_SIGNUP_GRANT = "MPS_SIGNUP_GRANT"  # Team grant / per-actor claim results
+    INBOUND_CALLER_PROTECTION = (
+        "INBOUND_CALLER_PROTECTION"  # Per-caller inbound spam limit settings
+    )
 
 
 class UserConfigurationKey(Enum):

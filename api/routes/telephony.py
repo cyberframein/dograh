@@ -32,7 +32,7 @@ from api.services.call_concurrency import (
     call_concurrency,
 )
 from api.services.quota_service import authorize_workflow_run_start
-from api.services.telephony import ws_auth
+from api.services.telephony import inbound_caller_protection, ws_auth
 from api.services.telephony.call_transfer_manager import get_call_transfer_manager
 from api.services.telephony.factory import (
     get_all_telephony_providers,
@@ -933,6 +933,18 @@ async def handle_inbound_run(request: Request):
             return provider_class.generate_validation_error_response(
                 TelephonyError.SIGNATURE_VALIDATION_FAILED
             )
+
+        # Per-caller spam protection (when the org has switched it on): only
+        # genuine, signed calls are counted, and a rejected caller takes no
+        # concurrency slot and starts no run.
+        if await inbound_caller_protection.should_reject(
+            config.organization_id, normalized_data.from_number
+        ):
+            logger.warning(
+                f"/inbound/run: caller {normalized_data.from_number} turned away "
+                f"for org {config.organization_id} (blocked or calling too often)"
+            )
+            return generic_hangup_response()
 
         try:
             concurrency_slot = await call_concurrency.acquire_org_slot(
