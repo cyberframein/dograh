@@ -1,0 +1,799 @@
+From 319ee3429c41a26166700b2a6aab0afc14deb279 Mon Sep 17 00:00:00 2001
+From: Suyash Gupta <suyash@cyberframe.in>
+Date: Thu, 3 Dec 2026 21:35:46 +0530
+Subject: [PATCH 3/3] feat(telephony): supervisor listen-in for live calls
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Lets the system that owns an agent (e.g. a CRM) give a supervisor a way to hear
+a call as it happens, without touching the call: no conference, no second leg,
+no provider API, nothing that can drop the AI mid-sentence.
+
+- The pipeline's audio handler relays each mixed audio chunk over Redis pub/sub
+  — but only while someone is listening (one cached presence lookup per chunk
+  otherwise), and the publish path never raises into the call or the recording.
+  Redis is the fan-out because the listener's socket rarely lands on the worker
+  holding the call.
+- POST /api/v1/public/agent/runs/{run_id}/monitor (X-API-Key, org-scoped) mints a
+  single-use, 2-minute ticket for one live call (409 once the call has ended).
+- WS /api/v1/telephony/monitor/{token}: subscribes BEFORE announcing the
+  listener (so the opening of the call is not lost), sends a JSON hello with the
+  audio format, raw PCM16 frames, then {"type":"ended"}; refuses a bad or used
+  ticket with close code 4401. The organization's API key never reaches the page.
+- Audio arrives in AudioConfig.buffer_size_seconds chunks (5 s), so a listener
+  hears the call that far behind live — same as the fork this replaces.
+
+LeadX carry-set patch P2 (headless-Dograh migration), ported from the fork's
+live monitor; stock files only gain lines. Tests: test_live_monitor (relay on
+Redis, presence cache, single-use ticket, fail-safe on Redis down, pipeline tap,
+ticket endpoint, socket end to end).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ api/routes/live_monitor.py             | 201 ++++++++++++++++++++
+ api/routes/main.py                     |   2 +
+ api/services/pipecat/event_handlers.py |  10 +
+ api/services/telephony/live_monitor.py | 250 +++++++++++++++++++++++++
+ api/tests/test_live_monitor.py         | 236 +++++++++++++++++++++++
+ 5 files changed, 699 insertions(+)
+ create mode 100644 api/routes/live_monitor.py
+ create mode 100644 api/services/telephony/live_monitor.py
+ create mode 100644 api/tests/test_live_monitor.py
+
+diff --git a/api/routes/live_monitor.py b/api/routes/live_monitor.py
+new file mode 100644
+index 0000000..0f02314
+--- /dev/null
++++ b/api/routes/live_monitor.py
+@@ -0,0 +1,201 @@
++"""Supervisor listen-in: hear a call while it is happening.
++
++1. The system that owns the agent (e.g. a CRM) asks for a one-shot ticket with
++   its API key: ``POST /public/agent/runs/{run_id}/monitor``.
++2. It hands the returned ``ws_url`` to the supervisor's browser, which opens
++   ``/telephony/monitor/{token}`` — the organization's API key never reaches
++   the page, and the token works once, for that one call.
++
++See ``api.services.telephony.live_monitor`` for why the audio comes over Redis
++rather than from the telephony provider.
++
++Socket wire format: a JSON hello ({"type":"hello","sample_rate":…,
++"num_channels":…}), then raw PCM16 binary frames (a {"type":"format",…} message
++first if the rate was not known at hello), then {"type":"ended"} when the call
++stops producing audio.
++"""
++
++from __future__ import annotations
++
++import asyncio
++import contextlib
++
++from fastapi import APIRouter, Header, HTTPException, WebSocket
++from loguru import logger
++from pydantic import BaseModel
++from starlette.websockets import WebSocketDisconnect, WebSocketState
++
++from api.db import db_client
++from api.services.telephony import live_monitor
++from api.utils.common import get_backend_endpoints
++
++router = APIRouter(tags=["live-monitor"])
++
++# If a call sends no audio for this long the listener is released, so a socket
++# never hangs open on a call that has already finished. (Audio arrives in
++# 5-second chunks, so this leaves room for several missed ones.)
++IDLE_TIMEOUT_SECONDS = 45
++
++
++class MonitorSessionResponse(BaseModel):
++    workflow_run_id: int
++    token: str
++    ws_url: str
++    expires_in: int
++
++
++@router.post(
++    "/public/agent/runs/{run_id}/monitor", response_model=MonitorSessionResponse
++)
++async def create_monitor_session(
++    run_id: int, x_api_key: str = Header(..., alias="X-API-Key")
++):
++    """Mint a short-lived, single-use ticket to listen to one call in progress."""
++    api_key = await db_client.validate_api_key(x_api_key)
++    if not api_key:
++        raise HTTPException(status_code=401, detail="Invalid API key")
++
++    run = await db_client.get_workflow_run(
++        run_id, organization_id=api_key.organization_id
++    )
++    if run is None:
++        raise HTTPException(status_code=404, detail="Workflow run not found")
++    if run.is_completed:
++        raise HTTPException(
++            status_code=409, detail="That call has ended — play the recording instead."
++        )
++
++    token, ttl = await live_monitor.mint_token(api_key.organization_id, run.id)
++    _, wss_endpoint = await get_backend_endpoints()
++
++    return MonitorSessionResponse(
++        workflow_run_id=run.id,
++        token=token,
++        ws_url=f"{wss_endpoint}/api/v1/telephony/monitor/{token}",
++        expires_in=ttl,
++    )
++
++
++async def _keep_listening(run_id: str) -> None:
++    """Hold the listener marker open for as long as the browser is attached."""
++    try:
++        while True:
++            await live_monitor.mark_listening(run_id)
++            await asyncio.sleep(live_monitor.LISTENER_REFRESH_SECONDS)
++    except asyncio.CancelledError:
++        raise
++    except Exception as e:
++        logger.debug(f"live monitor heartbeat stopped for {run_id}: {e}")
++
++
++async def _watch_for_hangup(websocket: WebSocket) -> None:
++    """Finish as soon as the browser closes the socket.
++
++    Without this the server would sit blocked waiting for the next audio chunk
++    and only notice the listener had gone when it next tried to send — leaving
++    a call publishing audio to nobody.
++    """
++    with contextlib.suppress(Exception):
++        while True:
++            message = await websocket.receive()
++            if message.get("type") == "websocket.disconnect":
++                return
++
++
++async def _pump_audio(
++    websocket: WebSocket, stream, run_id: str, format_known: bool
++) -> None:
++    """Forward call audio to the browser until the call goes quiet.
++
++    ``format_known`` says whether the hello already carried the sample rate. It
++    is passed in rather than re-read: a listener who connects while the call is
++    still ringing gets a hello with no rate, and by the time audio starts this
++    function would happily see the format in Redis and never tell the browser.
++    """
++    chunks = stream.chunks()
++    sent_format = format_known
++    try:
++        while True:
++            try:
++                chunk = await asyncio.wait_for(
++                    chunks.__anext__(), timeout=IDLE_TIMEOUT_SECONDS
++                )
++            except asyncio.TimeoutError:
++                logger.info(f"live monitor idle timeout for run {run_id}")
++                break
++            except StopAsyncIteration:
++                break
++
++            # The first chunk tells us the format when the listener arrived
++            # before the call had published any audio.
++            if not sent_format:
++                fmt = await live_monitor.get_audio_format(run_id) or {}
++                if fmt.get("sample_rate"):
++                    await websocket.send_json({"type": "format", **fmt})
++                    sent_format = True
++
++            await websocket.send_bytes(chunk)
++
++        if websocket.client_state == WebSocketState.CONNECTED:
++            await websocket.send_json({"type": "ended", "run_id": run_id})
++    finally:
++        with contextlib.suppress(Exception):
++            await chunks.aclose()
++
++
++@router.websocket("/telephony/monitor/{token}")
++async def monitor_call(websocket: WebSocket, token: str):
++    session = await live_monitor.resolve_token(token)
++    if not session:
++        # 4401: the token was wrong, already used, or expired.
++        await websocket.close(code=4401, reason="Invalid or expired monitor token")
++        return
++
++    run_id = str(session["run_id"])
++    await websocket.accept()
++
++    # Order matters: subscribe first, and only then announce the listener. The
++    # pipeline starts publishing the moment it sees somebody is there, and
++    # anything sent before the subscription completes is lost.
++    stream = await live_monitor.AudioStream(run_id).open()
++    await live_monitor.mark_listening(run_id)
++
++    fmt = await live_monitor.get_audio_format(run_id) or {}
++    await websocket.send_json(
++        {
++            "type": "hello",
++            "run_id": run_id,
++            "sample_rate": fmt.get("sample_rate"),
++            "num_channels": fmt.get("num_channels", 1),
++        }
++    )
++
++    tasks = [
++        asyncio.create_task(_keep_listening(run_id)),
++        asyncio.create_task(
++            _pump_audio(websocket, stream, run_id, bool(fmt.get("sample_rate")))
++        ),
++        asyncio.create_task(_watch_for_hangup(websocket)),
++    ]
++    try:
++        done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
++        for task in pending:
++            task.cancel()
++        for task in done:
++            exc = task.exception()
++            if exc and not isinstance(exc, WebSocketDisconnect):
++                logger.warning(f"live monitor stream failed for run {run_id}: {exc}")
++    except Exception as e:
++        logger.warning(f"live monitor failed for run {run_id}: {e}")
++    finally:
++        for task in tasks:
++            task.cancel()
++        for task in tasks:
++            with contextlib.suppress(asyncio.CancelledError, Exception):
++                await task
++        await stream.close()
++        await live_monitor.stop_listening(run_id)
++        if websocket.client_state == WebSocketState.CONNECTED:
++            with contextlib.suppress(Exception):
++                await websocket.close()
++        logger.info(f"live monitor listener left run {run_id}")
+diff --git a/api/routes/main.py b/api/routes/main.py
+index 623d682..fbe8604 100644
+--- a/api/routes/main.py
++++ b/api/routes/main.py
+@@ -13,6 +13,7 @@ from api.routes.credentials import router as credentials_router
+ from api.routes.dograh_account_connect import router as dograh_account_connect_router
+ from api.routes.folder import router as folder_router
+ from api.routes.knowledge_base import router as knowledge_base_router
++from api.routes.live_monitor import router as live_monitor_router
+ from api.routes.model_connections import router as model_connections_router
+ from api.routes.node_types import router as node_types_router
+ from api.routes.organization import router as organization_router
+@@ -65,6 +66,7 @@ router.include_router(public_embed_router)
+ router.include_router(public_embed_chat_router)
+ router.include_router(public_agent_router)
+ router.include_router(caller_protection_router)
++router.include_router(live_monitor_router)
+ router.include_router(public_download_router)
+ router.include_router(workflow_embed_router)
+ router.include_router(knowledge_base_router)
+diff --git a/api/services/pipecat/event_handlers.py b/api/services/pipecat/event_handlers.py
+index b124920..40a9554 100644
+--- a/api/services/pipecat/event_handlers.py
++++ b/api/services/pipecat/event_handlers.py
+@@ -30,6 +30,7 @@ from api.services.pipecat.termination_funnel_processor import (
+ from api.services.pipecat.tracing_config import get_trace_url
+ from api.services.pipecat.transcript_log_coordinator import TranscriptLogCoordinator
+ from api.services.posthog_tenant import capture_tenant_event
++from api.services.telephony import live_monitor
+ from api.services.workflow.initial_context import merge_external_initial_context
+ from api.services.workflow.pipecat_engine import PipecatEngine
+ from api.services.workflow_run_artifacts import upload_workflow_run_artifacts
+@@ -660,6 +661,15 @@ def register_audio_data_handler(
+         except MemoryError as e:
+             logger.error(f"Mixed audio buffer full: {e}")
+ 
++        # Supervisor listen-in: relay this chunk to a listener, if there is
++        # one. Must never disturb the call or the recording.
++        try:
++            await live_monitor.publish_audio(
++                workflow_run_id, audio, sample_rate, num_channels
++            )
++        except Exception as e:  # noqa: BLE001
++            logger.debug(f"live monitor publish skipped: {e}")
++
+     @audio_buffer.event_handler("on_track_audio_data")
+     async def on_track_audio_data(
+         buffer, user_audio, bot_audio, sample_rate, num_channels
+diff --git a/api/services/telephony/live_monitor.py b/api/services/telephony/live_monitor.py
+new file mode 100644
+index 0000000..04926ae
+--- /dev/null
++++ b/api/services/telephony/live_monitor.py
+@@ -0,0 +1,250 @@
++"""Live call monitoring — hear a call while it is happening.
++
++Every second of a call's audio already passes through this process: the
++telephony provider streams it over a websocket and the pipeline's audio buffer
++sees both directions merged. Monitoring taps that existing stream and relays it
++over Redis, so a supervisor's browser can listen to a call in progress *without
++touching the call itself* — no conference, no second leg, no provider API, and
++nothing that can drop the AI mid-sentence.
++
++(Moving a live call into a conference, which is how transfer works, replaces
++the provider's stream and takes the AI off the call. That is right for a
++transfer and fatal for listening in.)
++
++Redis is the fan-out because the API runs several independent workers: a
++browser's monitor socket almost never lands on the worker holding the call.
++
++Nothing is published unless somebody is actually listening — a call with no
++listener costs one *cached* Redis lookup per audio chunk, and the publish path
++never raises into the pipeline.
++
++The audio buffer emits a chunk every ``AudioConfig.buffer_size_seconds`` (5 s),
++so a listener hears the call that far behind live.
++"""
++
++from __future__ import annotations
++
++import json
++import secrets
++import time
++from typing import AsyncIterator, Dict, Optional, Tuple
++
++import redis.asyncio as aioredis
++from loguru import logger
++
++from api.constants import REDIS_URL
++
++# How long a listener's presence marker survives without a refresh. The socket
++# refreshes every LISTENER_REFRESH_SECONDS, so a browser that vanishes stops
++# the publishing within this window.
++LISTENER_TTL_SECONDS = 30
++LISTENER_REFRESH_SECONDS = 10
++
++# A monitor token is minted for one call and redeemed immediately by the
++# browser, so it only has to outlive the round trip.
++TOKEN_TTL_SECONDS = 120
++
++# Presence lookups are cached this long, so a busy call does not ask Redis
++# "is anyone listening?" for every chunk of audio.
++PRESENCE_CACHE_SECONDS = 1.0
++
++_redis_client: Optional[aioredis.Redis] = None
++
++# run_id -> (answer, cached_at)
++_presence_cache: Dict[str, Tuple[bool, float]] = {}
++
++
++async def _redis() -> aioredis.Redis:
++    global _redis_client
++    if _redis_client is None:
++        # Audio is raw bytes; do not let redis-py try to decode it.
++        _redis_client = await aioredis.from_url(REDIS_URL, decode_responses=False)
++    return _redis_client
++
++
++def audio_channel(run_id: str | int) -> str:
++    return f"monitor:audio:{run_id}"
++
++
++def listeners_key(run_id: str | int) -> str:
++    return f"monitor:listeners:{run_id}"
++
++
++def meta_key(run_id: str | int) -> str:
++    return f"monitor:meta:{run_id}"
++
++
++def token_key(token: str) -> str:
++    return f"monitor:token:{token}"
++
++
++# --------------------------------------------------------------------------
++# Publishing side (runs inside the call's pipeline)
++# --------------------------------------------------------------------------
++
++
++def _prune_presence_cache(now: float) -> None:
++    """Keep the cache from growing by one dead entry per call, forever."""
++    if len(_presence_cache) < 256:
++        return
++    stale = [k for k, (_, at) in _presence_cache.items() if (now - at) > 60]
++    for k in stale:
++        _presence_cache.pop(k, None)
++
++
++async def has_listener(run_id: str | int) -> bool:
++    """Is a supervisor listening to this call right now? Cached briefly."""
++    key = str(run_id)
++    now = time.monotonic()
++    cached = _presence_cache.get(key)
++    if cached and (now - cached[1]) < PRESENCE_CACHE_SECONDS:
++        return cached[0]
++
++    _prune_presence_cache(now)
++
++    try:
++        redis = await _redis()
++        present = bool(await redis.exists(listeners_key(run_id)))
++    except Exception as e:  # Redis down: monitoring is off, the call goes on.
++        logger.debug(f"live monitor presence check failed for {run_id}: {e}")
++        present = False
++
++    _presence_cache[key] = (present, now)
++    return present
++
++
++async def publish_audio(
++    run_id: str | int,
++    audio: bytes,
++    sample_rate: int,
++    num_channels: int,
++) -> None:
++    """Relay one chunk of call audio to whoever is listening.
++
++    Called from the pipeline's audio handler. It must never raise and must
++    never block the call: with no listener it does nothing but a cached lookup.
++    """
++    if not audio:
++        return
++    if not await has_listener(run_id):
++        return
++
++    try:
++        redis = await _redis()
++        # The listener needs to know how to play what it is about to receive.
++        await redis.setex(
++            meta_key(run_id),
++            LISTENER_TTL_SECONDS,
++            json.dumps({"sample_rate": sample_rate, "num_channels": num_channels}),
++        )
++        await redis.publish(audio_channel(run_id), audio)
++    except Exception as e:
++        logger.debug(f"live monitor publish failed for {run_id}: {e}")
++
++
++# --------------------------------------------------------------------------
++# Listening side (runs inside the monitor websocket)
++# --------------------------------------------------------------------------
++
++
++async def mark_listening(run_id: str | int) -> None:
++    """Announce (or renew) that somebody is listening to this call."""
++    redis = await _redis()
++    await redis.setex(listeners_key(run_id), LISTENER_TTL_SECONDS, b"1")
++
++
++async def stop_listening(run_id: str | int) -> None:
++    """Best-effort: stop the audio flowing as soon as the listener leaves."""
++    try:
++        redis = await _redis()
++        await redis.delete(listeners_key(run_id))
++    except Exception as e:
++        logger.debug(f"live monitor listener cleanup failed for {run_id}: {e}")
++
++
++async def get_audio_format(run_id: str | int) -> Optional[dict]:
++    """The sample rate / channel count of the audio being published, if known."""
++    try:
++        redis = await _redis()
++        raw = await redis.get(meta_key(run_id))
++        return json.loads(raw) if raw else None
++    except Exception:
++        return None
++
++
++class AudioStream:
++    """A live subscription to one call's audio.
++
++    Subscribing is deliberately separate from consuming: the caller must
++    ``open()`` (which completes the Redis SUBSCRIBE) *before* announcing itself
++    as a listener. An async generator would only subscribe on its first
++    iteration, leaving a window where the pipeline sees a listener and
++    publishes into a channel nobody is on yet — the opening moment of the call
++    is exactly what a supervisor wants to hear.
++    """
++
++    def __init__(self, run_id: str | int):
++        self._run_id = run_id
++        self._pubsub = None
++
++    async def open(self) -> "AudioStream":
++        redis = await _redis()
++        self._pubsub = redis.pubsub(ignore_subscribe_messages=True)
++        await self._pubsub.subscribe(audio_channel(self._run_id))
++        return self
++
++    async def chunks(self) -> AsyncIterator[bytes]:
++        if self._pubsub is None:
++            raise RuntimeError("AudioStream.open() must be awaited before chunks()")
++        async for message in self._pubsub.listen():
++            if message and message.get("type") == "message":
++                data = message.get("data")
++                if data:
++                    yield data
++
++    async def close(self) -> None:
++        if self._pubsub is None:
++            return
++        try:
++            await self._pubsub.unsubscribe(audio_channel(self._run_id))
++            await self._pubsub.aclose()
++        except Exception:
++            pass
++        finally:
++            self._pubsub = None
++
++
++# --------------------------------------------------------------------------
++# Tokens — the browser never sees the organization's API key
++# --------------------------------------------------------------------------
++
++
++async def mint_token(organization_id: int, run_id: str | int) -> Tuple[str, int]:
++    """Create a short-lived token that grants listening to exactly one call."""
++    token = secrets.token_urlsafe(32)
++    redis = await _redis()
++    await redis.setex(
++        token_key(token),
++        TOKEN_TTL_SECONDS,
++        json.dumps(
++            {"organization_id": organization_id, "run_id": str(run_id)}
++        ).encode(),
++    )
++    return token, TOKEN_TTL_SECONDS
++
++
++async def resolve_token(token: str) -> Optional[dict]:
++    """Look up a monitor token. Single use: redeeming it burns it."""
++    if not token:
++        return None
++    try:
++        redis = await _redis()
++        key = token_key(token)
++        raw = await redis.get(key)
++        if not raw:
++            return None
++        await redis.delete(key)
++        return json.loads(raw)
++    except Exception as e:
++        logger.warning(f"live monitor token lookup failed: {e}")
++        return None
+diff --git a/api/tests/test_live_monitor.py b/api/tests/test_live_monitor.py
+new file mode 100644
+index 0000000..1629d64
+--- /dev/null
++++ b/api/tests/test_live_monitor.py
+@@ -0,0 +1,236 @@
++"""Supervisor listen-in: the Redis relay, the pipeline tap, the ticket and the socket.
++
++The relay runs against the test Redis (REDIS_URL in .env.test); each test uses
++its own run id, so nothing collides.
++"""
++
++import asyncio
++import random
++from types import SimpleNamespace
++from unittest.mock import AsyncMock, patch
++
++import pytest
++from fastapi import FastAPI
++from fastapi.testclient import TestClient
++from starlette.websockets import WebSocketDisconnect
++
++from api.routes.live_monitor import router
++from api.services.pipecat.event_handlers import register_audio_data_handler
++from api.services.telephony import live_monitor
++
++
++@pytest.fixture
++async def run_id():
++    rid = random.randint(10_000_000, 99_999_999)
++    live_monitor._presence_cache.clear()
++    yield rid
++    redis = await live_monitor._redis()
++    for key in (live_monitor.listeners_key(rid), live_monitor.meta_key(rid)):
++        await redis.delete(key)
++    live_monitor._presence_cache.clear()
++
++
++# ----------------------------------------------------------------- relay
++
++
++async def test_nothing_is_published_while_nobody_listens(run_id):
++    await live_monitor.publish_audio(run_id, b"\x01\x02", 8000, 1)
++
++    assert await live_monitor.get_audio_format(run_id) is None
++
++
++async def test_a_listener_receives_the_calls_audio_and_its_format(run_id):
++    stream = await live_monitor.AudioStream(run_id).open()
++    await live_monitor.mark_listening(run_id)
++    try:
++        await live_monitor.publish_audio(run_id, b"\x01\x02\x03\x04", 8000, 1)
++        chunk = await asyncio.wait_for(stream.chunks().__anext__(), timeout=5)
++    finally:
++        await stream.close()
++        await live_monitor.stop_listening(run_id)
++
++    assert chunk == b"\x01\x02\x03\x04"
++    assert await live_monitor.get_audio_format(run_id) == {
++        "sample_rate": 8000,
++        "num_channels": 1,
++    }
++
++
++async def test_presence_is_cached_briefly_then_rechecked(run_id):
++    await live_monitor.mark_listening(run_id)
++    assert await live_monitor.has_listener(run_id) is True
++
++    await live_monitor.stop_listening(run_id)
++    assert await live_monitor.has_listener(run_id) is True, "still cached"
++
++    live_monitor._presence_cache.clear()
++    assert await live_monitor.has_listener(run_id) is False
++
++
++async def test_a_ticket_works_once_for_one_call():
++    token, ttl = await live_monitor.mint_token(11, 5)
++
++    assert ttl == live_monitor.TOKEN_TTL_SECONDS
++    assert await live_monitor.resolve_token(token) == {
++        "organization_id": 11,
++        "run_id": "5",
++    }
++    assert await live_monitor.resolve_token(token) is None
++    assert await live_monitor.resolve_token("not-a-token") is None
++    assert await live_monitor.resolve_token("") is None
++
++
++async def test_the_call_never_notices_when_redis_is_down(run_id):
++    broken = AsyncMock(side_effect=ConnectionError("down"))
++    with patch.object(live_monitor, "_redis", broken):
++        assert await live_monitor.has_listener(run_id) is False
++        with patch.object(live_monitor, "has_listener", AsyncMock(return_value=True)):
++            await live_monitor.publish_audio(run_id, b"\x01", 8000, 1)  # must not raise
++
++
++# ------------------------------------------------------------------- tap
++
++
++class _AudioBuffer:
++    def __init__(self):
++        self.handlers = {}
++
++    def event_handler(self, name):
++        def register(fn):
++            self.handlers[name] = fn
++            return fn
++
++        return register
++
++
++async def test_the_pipeline_relays_each_audio_chunk_and_keeps_recording():
++    buffer = _AudioBuffer()
++    buffers = SimpleNamespace(mixed=SimpleNamespace(append=AsyncMock()))
++    register_audio_data_handler(buffer, 77, buffers)
++
++    with patch.object(
++        live_monitor, "publish_audio", AsyncMock(side_effect=RuntimeError("x"))
++    ) as publish:
++        await buffer.handlers["on_audio_data"](buffer, b"\x01\x02", 8000, 1)
++
++    publish.assert_awaited_once_with(77, b"\x01\x02", 8000, 1)
++    buffers.mixed.append.assert_awaited_once_with(b"\x01\x02")
++
++
++# ---------------------------------------------------------------- ticket
++
++
++@pytest.fixture
++def client():
++    app = FastAPI()
++    app.include_router(router)
++    return TestClient(app)
++
++
++def _ticket(client, *, key_ok=True, run=SimpleNamespace(id=5, is_completed=False)):
++    get_run = AsyncMock(return_value=run)
++    with (
++        patch(
++            "api.routes.live_monitor.db_client.validate_api_key",
++            AsyncMock(
++                return_value=SimpleNamespace(organization_id=11) if key_ok else None
++            ),
++        ),
++        patch("api.routes.live_monitor.db_client.get_workflow_run", get_run),
++        patch.object(
++            live_monitor, "mint_token", AsyncMock(return_value=("tok-1", 120))
++        ),
++        patch(
++            "api.routes.live_monitor.get_backend_endpoints",
++            AsyncMock(return_value=("https://api.test", "wss://api.test")),
++        ),
++    ):
++        response = client.post(
++            "/public/agent/runs/5/monitor", headers={"X-API-Key": "k"}
++        )
++    return response, get_run
++
++
++def test_a_ticket_is_issued_for_a_live_call_in_the_keys_organization(client):
++    response, get_run = _ticket(client)
++
++    assert response.status_code == 200
++    assert response.json() == {
++        "workflow_run_id": 5,
++        "token": "tok-1",
++        "ws_url": "wss://api.test/api/v1/telephony/monitor/tok-1",
++        "expires_in": 120,
++    }
++    get_run.assert_awaited_once_with(5, organization_id=11)
++
++
++def test_no_ticket_for_an_ended_unknown_or_unauthorised_call(client):
++    assert (
++        _ticket(client, run=SimpleNamespace(id=5, is_completed=True))[0].status_code
++        == 409
++    )
++    assert _ticket(client, run=None)[0].status_code == 404
++    assert _ticket(client, key_ok=False)[0].status_code == 401
++
++
++# ---------------------------------------------------------------- socket
++
++
++def test_the_socket_refuses_a_bad_ticket(client):
++    with patch.object(live_monitor, "resolve_token", AsyncMock(return_value=None)):
++        with pytest.raises(WebSocketDisconnect) as closed:
++            with client.websocket_connect("/telephony/monitor/bad") as ws:
++                ws.receive_json()
++
++    assert closed.value.code == 4401
++
++
++def test_the_socket_plays_the_call_then_says_it_ended(client):
++    class _Stream:
++        closed = False
++
++        def __init__(self, run_id):
++            self.run_id = run_id
++
++        async def open(self):
++            return self
++
++        async def chunks(self):
++            for chunk in (b"\x01\x02", b"\x03\x04"):
++                yield chunk
++
++        async def close(self):
++            _Stream.closed = True
++
++    mark, stop = AsyncMock(), AsyncMock()
++    with (
++        patch.object(
++            live_monitor,
++            "resolve_token",
++            AsyncMock(return_value={"organization_id": 11, "run_id": "5"}),
++        ),
++        patch.object(live_monitor, "AudioStream", _Stream),
++        patch.object(live_monitor, "mark_listening", mark),
++        patch.object(live_monitor, "stop_listening", stop),
++        patch.object(
++            live_monitor,
++            "get_audio_format",
++            AsyncMock(return_value={"sample_rate": 8000, "num_channels": 1}),
++        ),
++    ):
++        with client.websocket_connect("/telephony/monitor/tok-1") as ws:
++            hello = ws.receive_json()
++            frames = [ws.receive_bytes(), ws.receive_bytes()]
++            ended = ws.receive_json()
++
++    assert hello == {
++        "type": "hello",
++        "run_id": "5",
++        "sample_rate": 8000,
++        "num_channels": 1,
++    }
++    assert frames == [b"\x01\x02", b"\x03\x04"]
++    assert ended == {"type": "ended", "run_id": "5"}
++    mark.assert_awaited()
++    stop.assert_awaited_once_with("5")
++    assert _Stream.closed
+-- 
+2.50.1 (Apple Git-155)
+

@@ -26,8 +26,29 @@ never as edits inside a Dograh fork — so upgrading Dograh stays a checkable st
 | # | What | Why it can't live in LeadX |
 |---|---|---|
 | P1 | `POST /api/v1/public/agent/runs/{run_id}/hangup` — end a run's phone call, live or ringing (Plivo implemented; other providers opt in) | Only the engine/carrier holds the live call |
-| P2 | Live listen-in for a supervisor | Only the engine has the audio |
-| P3 | Per-caller inbound spam limit | Must act before the call is answered |
+| P2 | Supervisor listen-in: `POST /api/v1/public/agent/runs/{run_id}/monitor` mints a single-use ticket; `WS /api/v1/telephony/monitor/{token}` streams the call (5 s chunks, as today) | Only the engine has the audio |
+| P3 | Per-caller inbound spam limit, off by default; `/api/v1/caller-protection` (settings, blocked list, block, unblock, events) | Must act before the call is answered |
+
+Patch files are numbered 0001 (P1), 0002 (P3), 0003 (P2) — the order they were built in.
+
+## Running it locally
+
+`dograh-stock` runs on port **8100** (`.claude/launch.json` → `dograh-stock-api`), with its own
+database `dograh_stock` and Redis DB 8 inside the BaatCRM dev containers (BaatCRM's data is
+untouched). Tests use `dograh_stock_test` and Redis DB 9.
+
+## Still needs a real call
+
+A real Plivo hang-up (live and ringing) and hearing real listen-in audio need an actual phone
+call on a carrier account — not covered by the local checks.
+
+## LeadX must, when it switches a workspace to stock
+
+- Turn spam protection on with today's values (`PUT /caller-protection/settings`
+  `{"enabled": true, "max_calls": 5, "window_sec": 300, "block_sec": 3600}`), or the workspace
+  silently loses it.
+- Point its Hang up button at P1 and its Listen button at P2; route the AI's "report abuse"
+  tool to `POST /caller-protection/blocked`.
 
 Where the work happens: `/Users/Shared/projects/leadx-ai-calling/dograh-stock`
 (clone of stock at the tag, branch `leadx/carry-set`; tests run with its own `venv`
