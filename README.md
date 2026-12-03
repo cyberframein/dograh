@@ -28,8 +28,10 @@ never as edits inside a Dograh fork — so upgrading Dograh stays a checkable st
 | P1 | `POST /api/v1/public/agent/runs/{run_id}/hangup` — end a run's phone call, live or ringing (Plivo implemented; other providers opt in) | Only the engine/carrier holds the live call |
 | P2 | Supervisor listen-in: `POST /api/v1/public/agent/runs/{run_id}/monitor` mints a single-use ticket; `WS /api/v1/telephony/monitor/{token}` streams the call (5 s chunks, as today) | Only the engine has the audio |
 | P3 | Per-caller inbound spam limit, off by default; `/api/v1/caller-protection` (settings, blocked list, block, unblock, events) | Must act before the call is answered |
+| P4 | Organization call limits set by its billing system: `/api/v1/call-limits` (GET; PUT `inbound_paused`, `concurrent_call_limit`). A paused organization's inbound calls are refused with stock's own quota message and hangup | LeadX holds the minutes, but the refusal must happen before the call is answered |
 
-Patch files are numbered 0001 (P1), 0002 (P3), 0003 (P2) — the order they were built in.
+Patch files are numbered 0001 (P1), 0002 (P3), 0003 (P2), 0004 (P4) — the order they were built in.
+That is the limit of 4: a fifth needs one of these sent upstream first.
 
 ## Running it locally
 
@@ -49,6 +51,9 @@ call on a carrier account — not covered by the local checks.
   silently loses it.
 - Point its Hang up button at P1 and its Listen button at P2; route the AI's "report abuse"
   tool to `POST /caller-protection/blocked`.
+- Pause inbound calls (`PUT /call-limits {"inbound_paused": true}`) whenever the workspace is
+  out of minutes or its plan has lapsed, and lift it when it pays; set the plan's concurrent
+  call limit (`{"concurrent_call_limit": N}`).
 
 Where the work happens: `/Users/Shared/projects/leadx-ai-calling/dograh-stock`
 (clone of stock at the tag, branch `leadx/carry-set`; tests run with its own `venv`
