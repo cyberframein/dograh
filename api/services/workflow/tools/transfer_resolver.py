@@ -28,12 +28,18 @@ class ResolvedTransferConfig:
 
 
 class TransferResolutionError(ValueError):
-    """Raised when a transfer destination cannot be resolved safely."""
+    """Raised when a transfer destination cannot be resolved safely.
 
-    def __init__(self, reason: str, message: str):
+    ``caller_message`` is set only when the resolver itself declined the
+    transfer and said what the caller should be told; every other failure is
+    technical and keeps the generic line.
+    """
+
+    def __init__(self, reason: str, message: str, caller_message: str | None = None):
         super().__init__(message)
         self.reason = reason
         self.message = message
+        self.caller_message = caller_message
 
 
 def _render_value(
@@ -368,6 +374,22 @@ def _resolve_from_response(
     config: dict[str, Any],
     resolution_id: str,
 ) -> ResolvedTransferConfig:
+    if response_data.get("status") == "declined":
+        # The resolver's system decided nobody should be rung (out of hours, no
+        # one on the roster, transfers switched off) and says what to tell the
+        # caller instead -- often a callback time only that system knows.
+        message = response_data.get("message")
+        if not isinstance(message, str) or not message.strip():
+            raise TransferResolutionError(
+                "invalid_resolver_response",
+                "A declined transfer must say why in message",
+            )
+        raise TransferResolutionError(
+            "declined",
+            "Transfer resolver declined the transfer",
+            caller_message=message.strip(),
+        )
+
     transfer_context = response_data.get("transfer_context")
     if not isinstance(transfer_context, dict):
         raise TransferResolutionError(

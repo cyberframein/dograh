@@ -670,7 +670,8 @@ class CustomToolManager:
                 except TransferResolutionError as e:
                     validation_error_result = {
                         "status": "failed",
-                        "message": "I'm sorry, but I couldn't find a valid destination for this transfer.",
+                        "message": e.caller_message
+                        or "I'm sorry, but I couldn't find a valid destination for this transfer.",
                         "action": "transfer_failed",
                         "reason": e.reason,
                     }
