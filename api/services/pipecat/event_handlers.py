@@ -30,6 +30,7 @@ from api.services.pipecat.termination_funnel_processor import (
 from api.services.pipecat.tracing_config import get_trace_url
 from api.services.pipecat.transcript_log_coordinator import TranscriptLogCoordinator
 from api.services.posthog_tenant import capture_tenant_event
+from api.services.telephony import live_monitor
 from api.services.workflow.initial_context import merge_external_initial_context
 from api.services.workflow.pipecat_engine import PipecatEngine
 from api.services.workflow_run_artifacts import upload_workflow_run_artifacts
@@ -659,6 +660,15 @@ def register_audio_data_handler(
             await in_memory_buffers.mixed.append(audio)
         except MemoryError as e:
             logger.error(f"Mixed audio buffer full: {e}")
+
+        # Supervisor listen-in: relay this chunk to a listener, if there is
+        # one. Must never disturb the call or the recording.
+        try:
+            await live_monitor.publish_audio(
+                workflow_run_id, audio, sample_rate, num_channels
+            )
+        except Exception as e:  # noqa: BLE001
+            logger.debug(f"live monitor publish skipped: {e}")
 
     @audio_buffer.event_handler("on_track_audio_data")
     async def on_track_audio_data(

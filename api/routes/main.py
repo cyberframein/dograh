@@ -13,6 +13,7 @@ from api.routes.credentials import router as credentials_router
 from api.routes.dograh_account_connect import router as dograh_account_connect_router
 from api.routes.folder import router as folder_router
 from api.routes.knowledge_base import router as knowledge_base_router
+from api.routes.live_monitor import router as live_monitor_router
 from api.routes.model_connections import router as model_connections_router
 from api.routes.node_types import router as node_types_router
 from api.routes.organization import router as organization_router
@@ -65,6 +66,7 @@ router.include_router(public_embed_router)
 router.include_router(public_embed_chat_router)
 router.include_router(public_agent_router)
 router.include_router(caller_protection_router)
+router.include_router(live_monitor_router)
 router.include_router(public_download_router)
 router.include_router(workflow_embed_router)
 router.include_router(knowledge_base_router)
