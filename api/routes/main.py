@@ -7,6 +7,7 @@ from pydantic import BaseModel
 
 from api.routes.agent_stream import router as agent_stream_router
 from api.routes.auth import router as auth_router
+from api.routes.call_limits import router as call_limits_router
 from api.routes.caller_protection import router as caller_protection_router
 from api.routes.campaign import router as campaign_router
 from api.routes.credentials import router as credentials_router
@@ -66,6 +67,7 @@ router.include_router(public_embed_router)
 router.include_router(public_embed_chat_router)
 router.include_router(public_agent_router)
 router.include_router(caller_protection_router)
+router.include_router(call_limits_router)
 router.include_router(live_monitor_router)
 router.include_router(public_download_router)
 router.include_router(workflow_embed_router)

@@ -164,6 +164,9 @@ class WorkflowRunStatus(Enum):
 class OrganizationConfigurationKey(Enum):
     CALL_EVENTS = "CALL_EVENTS"
     CONCURRENT_CALL_LIMIT = "CONCURRENT_CALL_LIMIT"
+    # Set by the system that bills the organization (e.g. a CRM holding its
+    # prepaid minutes): while true, inbound calls are refused before they start.
+    INBOUND_CALLS_PAUSED = "INBOUND_CALLS_PAUSED"
     TELEPHONY_CONFIGURATION = (
         "TELEPHONY_CONFIGURATION"  # Stores all providers + active one
     )

@@ -32,7 +32,7 @@ from api.services.call_concurrency import (
     call_concurrency,
 )
 from api.services.quota_service import authorize_workflow_run_start
-from api.services.telephony import inbound_caller_protection, ws_auth
+from api.services.telephony import inbound_caller_protection, org_call_limits, ws_auth
 from api.services.telephony.call_transfer_manager import get_call_transfer_manager
 from api.services.telephony.factory import (
     get_all_telephony_providers,
@@ -945,6 +945,17 @@ async def handle_inbound_run(request: Request):
                 f"for org {config.organization_id} (blocked or calling too often)"
             )
             return generic_hangup_response()
+
+        # Inbound paused by the system that bills the organization (out of
+        # minutes, plan lapsed): refused like stock's own quota refusal.
+        if await org_call_limits.inbound_paused(config.organization_id):
+            logger.warning(
+                f"/inbound/run: inbound calls are paused for org "
+                f"{config.organization_id}"
+            )
+            return provider_class.generate_validation_error_response(
+                TelephonyError.QUOTA_EXCEEDED
+            )
 
         try:
             concurrency_slot = await call_concurrency.acquire_org_slot(
