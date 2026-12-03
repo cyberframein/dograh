@@ -1,0 +1,579 @@
+From d2f63105974e46c51669fb28069e9e7b32f46eb0 Mon Sep 17 00:00:00 2001
+From: Suyash Gupta <suyash@cyberframe.in>
+Date: Thu, 3 Dec 2026 21:27:23 +0530
+Subject: [PATCH] feat(telephony): end a run's phone call through the public
+ agent API
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Adds POST /api/v1/public/agent/runs/{run_id}/hangup (X-API-Key, org-scoped),
+so a system that started a call through the public agent API can end it — while
+it is ringing or once it is live. Stock Dograh has no way to end a live run from
+outside its pipeline; a CRM's "Hang up" button needs one.
+
+- TelephonyProvider.hangup_call(call_id): new cross-provider hook, default
+  NotImplementedError (reported as 501), so providers opt in.
+- PlivoProvider.hangup_call: DELETE the Call; if it is not a live call yet
+  (the run still holds the request UUID), cancel the Request instead. 404 on
+  both means the call is already over, which counts as ended.
+- services/telephony/run_hangup.py: org-scoped run lookup, provider resolved
+  through get_telephony_provider_for_run (respects the run's own telephony
+  configuration), records gathered_context.hangup_requested_via = "api".
+  Ending the call at the carrier closes its media stream, so the pipeline
+  finishes on its own wherever it runs.
+- Status codes: 200 ended / already_ended, 404 unknown or other org's run,
+  409 no phone call on the run, 501 provider unsupported, 502 provider refused.
+
+LeadX carry-set patch P1 (headless-Dograh migration), purely additive to stock
+files. Tests: test_run_hangup (service + route), telephony/plivo/test_hangup_call.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ api/routes/public_agent.py                    |  40 ++++
+ api/services/telephony/base.py                |  22 ++
+ .../telephony/providers/plivo/provider.py     |  36 ++++
+ api/services/telephony/run_hangup.py          |  69 +++++++
+ api/tests/telephony/plivo/test_hangup_call.py | 111 ++++++++++
+ api/tests/test_run_hangup.py                  | 193 ++++++++++++++++++
+ 6 files changed, 471 insertions(+)
+ create mode 100644 api/services/telephony/run_hangup.py
+ create mode 100644 api/tests/telephony/plivo/test_hangup_call.py
+ create mode 100644 api/tests/test_run_hangup.py
+
+diff --git a/api/routes/public_agent.py b/api/routes/public_agent.py
+index 3dd90c8..28eebdf 100644
+--- a/api/routes/public_agent.py
++++ b/api/routes/public_agent.py
+@@ -27,6 +27,13 @@ from api.services.telephony.outbound_readiness import (
+     OutboundSetupIncompleteError,
+     resolve_outbound_configuration_id,
+ )
++from api.services.telephony.run_hangup import (
++    HangupFailedError,
++    HangupUnsupportedError,
++    NoCallToEndError,
++    RunNotFoundError,
++    hangup_workflow_run,
++)
+ from api.services.workflow.initial_context import merge_external_initial_context
+ from api.services.workflow.run_creation import prepare_workflow_run_inputs
+ from api.services.workflow_run_failure import mark_workflow_run_failed
+@@ -56,6 +63,13 @@ class TriggerCallResponse(BaseModel):
+     workflow_run_name: str
+ 
+ 
++class HangupRunResponse(BaseModel):
++    """Result of ending a run's phone call."""
++
++    workflow_run_id: int
++    status: str  # "ended" | "already_ended"
++
++
+ @dataclass
+ class ResolvedAgentTarget:
+     workflow: object
+@@ -507,3 +521,29 @@ async def initiate_call_test_by_workflow_uuid(
+         use_draft=True,
+         target_resolver=_resolve_workflow_uuid_target,
+     )
++
++
++@router.post("/runs/{run_id}/hangup", response_model=HangupRunResponse)
++async def hangup_run(
++    run_id: int,
++    x_api_key: str = Header(..., alias="X-API-Key"),
++):
++    """End a run's phone call — live, or still ringing.
++
++    The run must belong to the API key's organization. Ending an already
++    finished call is not an error: it reports ``already_ended``.
++    """
++    api_key = await _validate_api_key(x_api_key)
++
++    try:
++        outcome = await hangup_workflow_run(run_id, api_key.organization_id)
++    except RunNotFoundError:
++        raise HTTPException(status_code=404, detail="Workflow run not found")
++    except NoCallToEndError as exc:
++        raise HTTPException(status_code=409, detail=str(exc))
++    except HangupUnsupportedError as exc:
++        raise HTTPException(status_code=501, detail=str(exc))
++    except HangupFailedError as exc:
++        raise HTTPException(status_code=502, detail=str(exc))
++
++    return HangupRunResponse(workflow_run_id=run_id, status=outcome.value)
+diff --git a/api/services/telephony/base.py b/api/services/telephony/base.py
+index dd40d13..2e8a56e 100644
+--- a/api/services/telephony/base.py
++++ b/api/services/telephony/base.py
+@@ -225,6 +225,28 @@ class TelephonyProvider(ABC):
+         """
+         pass
+ 
++    async def hangup_call(self, call_id: str) -> bool:
++        """End a call from outside its pipeline — live, or still ringing.
++
++        Used by ``POST /public/agent/runs/{run_id}/hangup``. Ending the call at
++        the carrier closes its media stream, so the pipeline finishes on its own
++        on whichever worker is running it.
++
++        Args:
++            call_id: The provider-specific call identifier stored on the run
++                (``gathered_context["call_id"]``).
++
++        Returns:
++            True when the call is gone (ended now, or already over); False when
++            the provider refused.
++
++        Raises:
++            NotImplementedError: this provider cannot end a call by id yet.
++        """
++        raise NotImplementedError(
++            f"{getattr(self, 'PROVIDER_NAME', type(self).__name__)} cannot end a call by id"
++        )
++
+     @abstractmethod
+     async def get_available_phone_numbers(self) -> List[str]:
+         """
+diff --git a/api/services/telephony/providers/plivo/provider.py b/api/services/telephony/providers/plivo/provider.py
+index 8960097..8232da4 100644
+--- a/api/services/telephony/providers/plivo/provider.py
++++ b/api/services/telephony/providers/plivo/provider.py
+@@ -131,6 +131,42 @@ class PlivoProvider(TelephonyProvider):
+ 
+                 return await response.json()
+ 
++    async def hangup_call(self, call_id: str) -> bool:
++        """End a live call, or cancel an outbound one that is still ringing.
++
++        A run's ``call_id`` is Plivo's request UUID until the call is answered,
++        then the call UUID, so try both: a 404 on one means "not that kind".
++        404 on both means the call is already over — which is success.
++
++        https://docs.plivo.com/docs/voice/api/calls#hang-up-a-call
++        https://docs.plivo.com/docs/voice/api/request#cancel-a-request
++        """
++        # Hanging up needs only the account, not a caller ID (unlike dialling).
++        if not call_id or not self.auth_id or not self.auth_token:
++            logger.warning("Cannot hang up Plivo call: missing call ID or credentials")
++            return False
++
++        auth = aiohttp.BasicAuth(self.auth_id, self.auth_token)
++        try:
++            async with aiohttp.ClientSession() as session:
++                for kind in ("Call", "Request"):
++                    endpoint = f"{self.base_url}/{kind}/{call_id}/"
++                    async with session.delete(endpoint, auth=auth) as response:
++                        if response.status == 204:
++                            return True
++                        if response.status != 404:
++                            body = await response.text()
++                            logger.error(
++                                f"Failed to hang up Plivo {kind.lower()} {call_id}: "
++                                f"status={response.status} body={body}"
++                            )
++                            return False
++        except Exception as exc:
++            logger.exception(f"Failed to hang up Plivo call {call_id}: {exc}")
++            return False
++
++        return True
++
+     async def get_available_phone_numbers(self) -> List[str]:
+         return self.from_numbers
+ 
+diff --git a/api/services/telephony/run_hangup.py b/api/services/telephony/run_hangup.py
+new file mode 100644
+index 0000000..8cfaeb8
+--- /dev/null
++++ b/api/services/telephony/run_hangup.py
+@@ -0,0 +1,69 @@
++"""End a workflow run's phone call from outside its pipeline.
++
++Backs ``POST /public/agent/runs/{run_id}/hangup``: an external system (a CRM's
++"Hang up" button) ends a call it started through the public agent API — while it
++is still ringing or once it is live.
++
++Ending the call at the carrier closes its media stream, so the pipeline finishes
++on its own on whichever worker hosts it; nothing here has to reach that worker.
++"""
++
++from enum import Enum
++
++from loguru import logger
++
++from api.db import db_client
++from api.services.telephony.factory import get_telephony_provider_for_run
++
++
++class HangupOutcome(str, Enum):
++    ENDED = "ended"
++    ALREADY_ENDED = "already_ended"
++
++
++class RunNotFoundError(Exception):
++    """No run with that id in this organization."""
++
++
++class HangupUnsupportedError(Exception):
++    """The run's telephony provider cannot end a call by id."""
++
++
++class NoCallToEndError(Exception):
++    """The run has no phone call (e.g. a web call, or it never dialled)."""
++
++
++class HangupFailedError(Exception):
++    """The telephony provider refused to end the call."""
++
++
++async def hangup_workflow_run(run_id: int, organization_id: int) -> HangupOutcome:
++    # Org-scoped lookup: another organization's run reads as "not found".
++    run = await db_client.get_workflow_run(run_id, organization_id=organization_id)
++    if run is None:
++        raise RunNotFoundError(run_id)
++
++    if run.is_completed:
++        return HangupOutcome.ALREADY_ENDED
++
++    call_id = (run.gathered_context or {}).get("call_id")
++    if not call_id:
++        raise NoCallToEndError("This run has no phone call to end.")
++
++    provider = await get_telephony_provider_for_run(run, organization_id)
++    try:
++        ended = await provider.hangup_call(call_id)
++    except NotImplementedError as exc:
++        raise HangupUnsupportedError(str(exc)) from exc
++
++    if not ended:
++        raise HangupFailedError("The telephony provider did not end the call.")
++
++    # Say who ended it, for the run's record; the call's own completion (status
++    # callback / stream close) still finalises the run as usual.
++    await db_client.update_workflow_run(
++        run_id=run.id, gathered_context={"hangup_requested_via": "api"}
++    )
++    logger.info(f"Run {run.id}: call {call_id} ended via the hang-up API")
++
++    return HangupOutcome.ENDED
+diff --git a/api/tests/telephony/plivo/test_hangup_call.py b/api/tests/telephony/plivo/test_hangup_call.py
+new file mode 100644
+index 0000000..8ead9a0
+--- /dev/null
++++ b/api/tests/telephony/plivo/test_hangup_call.py
+@@ -0,0 +1,111 @@
++"""PlivoProvider.hangup_call — ending a run's call from outside its pipeline."""
++
++from unittest.mock import patch
++
++import aiohttp
++import pytest
++
++from api.services.telephony.providers.plivo.provider import PlivoProvider
++
++BASE = "https://api.plivo.com/v1/Account/MAAUTHID"
++
++
++class _Response:
++    def __init__(self, status: int, body: str = ""):
++        self.status = status
++        self._body = body
++
++    async def __aenter__(self):
++        return self
++
++    async def __aexit__(self, *_args):
++        return None
++
++    async def text(self):
++        return self._body
++
++
++class _Session:
++    """Answers DELETEs with the given statuses, in order."""
++
++    def __init__(self, *statuses: int):
++        self.statuses = list(statuses)
++        self.deleted = []
++
++    async def __aenter__(self):
++        return self
++
++    async def __aexit__(self, *_args):
++        return None
++
++    def delete(self, endpoint, *, auth):
++        self.deleted.append(endpoint)
++        return _Response(self.statuses.pop(0), body="nope")
++
++
++def _provider(**overrides) -> PlivoProvider:
++    config = {
++        "auth_id": "MAAUTHID",
++        "auth_token": "secret",
++        "from_numbers": ["+911234"],
++    }
++    return PlivoProvider({**config, **overrides})
++
++
++async def _hangup(session: _Session, provider: PlivoProvider | None = None) -> bool:
++    with patch(
++        "api.services.telephony.providers.plivo.provider.aiohttp.ClientSession",
++        return_value=session,
++    ):
++        return await (provider or _provider()).hangup_call("uuid-1")
++
++
++@pytest.mark.asyncio
++async def test_a_live_call_is_hung_up():
++    session = _Session(204)
++
++    assert await _hangup(session) is True
++    assert session.deleted == [f"{BASE}/Call/uuid-1/"]
++
++
++@pytest.mark.asyncio
++async def test_a_call_still_ringing_is_cancelled_as_a_request():
++    session = _Session(404, 204)
++
++    assert await _hangup(session) is True
++    assert session.deleted == [f"{BASE}/Call/uuid-1/", f"{BASE}/Request/uuid-1/"]
++
++
++@pytest.mark.asyncio
++async def test_a_call_already_over_counts_as_ended():
++    assert await _hangup(_Session(404, 404)) is True
++
++
++@pytest.mark.asyncio
++async def test_a_provider_error_is_reported_and_not_retried_as_a_request():
++    session = _Session(500)
++
++    assert await _hangup(session) is False
++    assert session.deleted == [f"{BASE}/Call/uuid-1/"]
++
++
++@pytest.mark.asyncio
++async def test_hanging_up_needs_only_the_account_not_a_caller_id():
++    assert await _hangup(_Session(204), _provider(from_numbers=[])) is True
++
++
++@pytest.mark.asyncio
++async def test_missing_credentials_send_nothing():
++    session = _Session()
++
++    assert await _hangup(session, _provider(auth_token="")) is False
++    assert session.deleted == []
++
++
++@pytest.mark.asyncio
++async def test_a_network_failure_is_reported_as_not_ended():
++    class _Broken(_Session):
++        def delete(self, endpoint, *, auth):
++            raise aiohttp.ClientError("down")
++
++    assert await _hangup(_Broken()) is False
+diff --git a/api/tests/test_run_hangup.py b/api/tests/test_run_hangup.py
+new file mode 100644
+index 0000000..0e01aea
+--- /dev/null
++++ b/api/tests/test_run_hangup.py
+@@ -0,0 +1,193 @@
++"""Ending a run's phone call: the service and POST /public/agent/runs/{id}/hangup."""
++
++from types import SimpleNamespace
++from unittest.mock import AsyncMock, patch
++
++import pytest
++from fastapi import FastAPI
++from fastapi.testclient import TestClient
++
++from api.routes.public_agent import router
++from api.services.telephony.base import TelephonyProvider
++from api.services.telephony.run_hangup import (
++    HangupFailedError,
++    HangupOutcome,
++    HangupUnsupportedError,
++    NoCallToEndError,
++    RunNotFoundError,
++    hangup_workflow_run,
++)
++
++SERVICE = "api.services.telephony.run_hangup"
++
++
++def _run(*, completed: bool = False, call_id: str | None = "uuid-1"):
++    return SimpleNamespace(
++        id=5,
++        is_completed=completed,
++        gathered_context={"call_id": call_id} if call_id else {},
++    )
++
++
++def _provider(result=True):
++    hangup = (
++        AsyncMock(side_effect=result)
++        if isinstance(result, Exception)
++        else AsyncMock(return_value=result)
++    )
++    return SimpleNamespace(PROVIDER_NAME="plivo", hangup_call=hangup)
++
++
++async def _hangup(run, provider=None):
++    db = SimpleNamespace(
++        get_workflow_run=AsyncMock(return_value=run),
++        update_workflow_run=AsyncMock(),
++    )
++    resolver = AsyncMock(return_value=provider or _provider())
++    with (
++        patch(f"{SERVICE}.db_client", db),
++        patch(f"{SERVICE}.get_telephony_provider_for_run", resolver),
++    ):
++        try:
++            return await hangup_workflow_run(5, organization_id=11), db, resolver
++        except Exception as exc:  # noqa: BLE001 — returned for assertions
++            return exc, db, resolver
++
++
++# ---------------------------------------------------------------- service
++
++
++@pytest.mark.asyncio
++async def test_a_live_call_is_ended_through_the_runs_own_provider():
++    provider = _provider()
++    outcome, db, resolver = await _hangup(_run(), provider)
++
++    assert outcome is HangupOutcome.ENDED
++    db.get_workflow_run.assert_awaited_once_with(5, organization_id=11)
++    resolver.assert_awaited_once()
++    assert resolver.await_args.args[1] == 11
++    provider.hangup_call.assert_awaited_once_with("uuid-1")
++    db.update_workflow_run.assert_awaited_once_with(
++        run_id=5, gathered_context={"hangup_requested_via": "api"}
++    )
++
++
++@pytest.mark.asyncio
++async def test_another_organizations_run_is_not_found():
++    outcome, _db, resolver = await _hangup(None)
++
++    assert isinstance(outcome, RunNotFoundError)
++    resolver.assert_not_awaited()
++
++
++@pytest.mark.asyncio
++async def test_a_finished_call_reports_already_ended_without_calling_the_provider():
++    provider = _provider()
++    outcome, _db, _resolver = await _hangup(_run(completed=True), provider)
++
++    assert outcome is HangupOutcome.ALREADY_ENDED
++    provider.hangup_call.assert_not_awaited()
++
++
++@pytest.mark.asyncio
++async def test_a_run_without_a_phone_call_has_nothing_to_end():
++    outcome, _db, _resolver = await _hangup(_run(call_id=None))
++
++    assert isinstance(outcome, NoCallToEndError)
++
++
++@pytest.mark.asyncio
++async def test_a_provider_that_cannot_hang_up_by_id_is_reported_as_unsupported():
++    outcome, _db, _resolver = await _hangup(
++        _run(), _provider(NotImplementedError("twilio cannot"))
++    )
++
++    assert isinstance(outcome, HangupUnsupportedError)
++
++
++@pytest.mark.asyncio
++async def test_a_provider_refusal_is_a_failure_and_nothing_is_recorded():
++    outcome, db, _resolver = await _hangup(_run(), _provider(False))
++
++    assert isinstance(outcome, HangupFailedError)
++    db.update_workflow_run.assert_not_awaited()
++
++
++@pytest.mark.asyncio
++async def test_providers_cannot_hang_up_by_id_unless_they_say_so():
++    with pytest.raises(NotImplementedError, match="twilio"):
++        await TelephonyProvider.hangup_call(
++            SimpleNamespace(PROVIDER_NAME="twilio"), "x"
++        )
++
++
++# ------------------------------------------------------------------ route
++
++
++@pytest.fixture
++def client():
++    app = FastAPI()
++    app.include_router(router)
++    return TestClient(app)
++
++
++def _post(client, *, key="dgr_ok", outcome=HangupOutcome.ENDED):
++    validate = AsyncMock(
++        return_value=SimpleNamespace(id=1, organization_id=11, created_by=2)
++        if key == "dgr_ok"
++        else None
++    )
++    service = (
++        AsyncMock(side_effect=outcome)
++        if isinstance(outcome, Exception)
++        else AsyncMock(return_value=outcome)
++    )
++    with (
++        patch("api.routes.public_agent.db_client.validate_api_key", validate),
++        patch("api.routes.public_agent.hangup_workflow_run", service),
++    ):
++        headers = {"X-API-Key": key} if key else {}
++        return client.post("/public/agent/runs/5/hangup", headers=headers), service
++
++
++def test_route_ends_the_call_for_the_keys_organization(client):
++    response, service = _post(client)
++
++    assert response.status_code == 200
++    assert response.json() == {"workflow_run_id": 5, "status": "ended"}
++    service.assert_awaited_once_with(5, 11)
++
++
++def test_route_reports_an_already_finished_call(client):
++    response, _ = _post(client, outcome=HangupOutcome.ALREADY_ENDED)
++
++    assert response.status_code == 200
++    assert response.json()["status"] == "already_ended"
++
++
++@pytest.mark.parametrize(
++    ("error", "status"),
++    [
++        (RunNotFoundError(5), 404),
++        (NoCallToEndError("no call"), 409),
++        (HangupUnsupportedError("twilio cannot"), 501),
++        (HangupFailedError("refused"), 502),
++    ],
++)
++def test_route_maps_each_failure_to_a_clear_status(client, error, status):
++    response, _ = _post(client, outcome=error)
++
++    assert response.status_code == status
++
++
++def test_route_rejects_a_bad_key(client):
++    response, service = _post(client, key="dgr_bad")
++
++    assert response.status_code == 401
++    service.assert_not_awaited()
++
++
++def test_route_requires_a_key(client):
++    response, _ = _post(client, key=None)
++
++    assert response.status_code == 422
+-- 
+2.50.1 (Apple Git-155)
+
