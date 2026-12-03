@@ -131,6 +131,42 @@ class PlivoProvider(TelephonyProvider):
 
                 return await response.json()
 
+    async def hangup_call(self, call_id: str) -> bool:
+        """End a live call, or cancel an outbound one that is still ringing.
+
+        A run's ``call_id`` is Plivo's request UUID until the call is answered,
+        then the call UUID, so try both: a 404 on one means "not that kind".
+        404 on both means the call is already over — which is success.
+
+        https://docs.plivo.com/docs/voice/api/calls#hang-up-a-call
+        https://docs.plivo.com/docs/voice/api/request#cancel-a-request
+        """
+        # Hanging up needs only the account, not a caller ID (unlike dialling).
+        if not call_id or not self.auth_id or not self.auth_token:
+            logger.warning("Cannot hang up Plivo call: missing call ID or credentials")
+            return False
+
+        auth = aiohttp.BasicAuth(self.auth_id, self.auth_token)
+        try:
+            async with aiohttp.ClientSession() as session:
+                for kind in ("Call", "Request"):
+                    endpoint = f"{self.base_url}/{kind}/{call_id}/"
+                    async with session.delete(endpoint, auth=auth) as response:
+                        if response.status == 204:
+                            return True
+                        if response.status != 404:
+                            body = await response.text()
+                            logger.error(
+                                f"Failed to hang up Plivo {kind.lower()} {call_id}: "
+                                f"status={response.status} body={body}"
+                            )
+                            return False
+        except Exception as exc:
+            logger.exception(f"Failed to hang up Plivo call {call_id}: {exc}")
+            return False
+
+        return True
+
     async def get_available_phone_numbers(self) -> List[str]:
         return self.from_numbers
 

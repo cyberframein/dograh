@@ -27,6 +27,13 @@ from api.services.telephony.outbound_readiness import (
     OutboundSetupIncompleteError,
     resolve_outbound_configuration_id,
 )
+from api.services.telephony.run_hangup import (
+    HangupFailedError,
+    HangupUnsupportedError,
+    NoCallToEndError,
+    RunNotFoundError,
+    hangup_workflow_run,
+)
 from api.services.workflow.initial_context import merge_external_initial_context
 from api.services.workflow.run_creation import prepare_workflow_run_inputs
 from api.services.workflow_run_failure import mark_workflow_run_failed
@@ -54,6 +61,13 @@ class TriggerCallResponse(BaseModel):
     status: str
     workflow_run_id: int
     workflow_run_name: str
+
+
+class HangupRunResponse(BaseModel):
+    """Result of ending a run's phone call."""
+
+    workflow_run_id: int
+    status: str  # "ended" | "already_ended"
 
 
 @dataclass
@@ -507,3 +521,29 @@ async def initiate_call_test_by_workflow_uuid(
         use_draft=True,
         target_resolver=_resolve_workflow_uuid_target,
     )
+
+
+@router.post("/runs/{run_id}/hangup", response_model=HangupRunResponse)
+async def hangup_run(
+    run_id: int,
+    x_api_key: str = Header(..., alias="X-API-Key"),
+):
+    """End a run's phone call — live, or still ringing.
+
+    The run must belong to the API key's organization. Ending an already
+    finished call is not an error: it reports ``already_ended``.
+    """
+    api_key = await _validate_api_key(x_api_key)
+
+    try:
+        outcome = await hangup_workflow_run(run_id, api_key.organization_id)
+    except RunNotFoundError:
+        raise HTTPException(status_code=404, detail="Workflow run not found")
+    except NoCallToEndError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    except HangupUnsupportedError as exc:
+        raise HTTPException(status_code=501, detail=str(exc))
+    except HangupFailedError as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
+
+    return HangupRunResponse(workflow_run_id=run_id, status=outcome.value)

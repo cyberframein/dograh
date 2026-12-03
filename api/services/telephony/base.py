@@ -225,6 +225,28 @@ class TelephonyProvider(ABC):
         """
         pass
 
+    async def hangup_call(self, call_id: str) -> bool:
+        """End a call from outside its pipeline — live, or still ringing.
+
+        Used by ``POST /public/agent/runs/{run_id}/hangup``. Ending the call at
+        the carrier closes its media stream, so the pipeline finishes on its own
+        on whichever worker is running it.
+
+        Args:
+            call_id: The provider-specific call identifier stored on the run
+                (``gathered_context["call_id"]``).
+
+        Returns:
+            True when the call is gone (ended now, or already over); False when
+            the provider refused.
+
+        Raises:
+            NotImplementedError: this provider cannot end a call by id yet.
+        """
+        raise NotImplementedError(
+            f"{getattr(self, 'PROVIDER_NAME', type(self).__name__)} cannot end a call by id"
+        )
+
     @abstractmethod
     async def get_available_phone_numbers(self) -> List[str]:
         """
