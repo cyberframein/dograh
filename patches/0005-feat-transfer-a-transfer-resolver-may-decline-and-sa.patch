@@ -1,0 +1,250 @@
+From 872a07a3162934a50c1fc817dff2769acf92bf04 Mon Sep 17 00:00:00 2001
+From: Suyash Gupta <suyash@cyberframe.in>
+Date: Fri, 4 Dec 2026 03:33:07 +0530
+Subject: [PATCH 5/5] feat(transfer): a transfer resolver may decline and say
+ what the caller hears
+
+A dynamic transfer's resolver can now answer {"status": "declined",
+"message": ...} when nobody should be rung (out of hours, empty roster,
+transfers switched off). The agent is handed those words instead of the
+generic "couldn't find a valid destination", so a caller can be told the
+real callback time that only the resolver's system knows. Every other
+resolution failure keeps the generic line.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../workflow/pipecat_engine_custom_tools.py   |   3 +-
+ .../workflow/tools/transfer_resolver.py       |  26 ++-
+ api/tests/test_transfer_resolver_declined.py  | 158 ++++++++++++++++++
+ 3 files changed, 184 insertions(+), 3 deletions(-)
+ create mode 100644 api/tests/test_transfer_resolver_declined.py
+
+diff --git a/api/services/workflow/pipecat_engine_custom_tools.py b/api/services/workflow/pipecat_engine_custom_tools.py
+index add1e228..870fee11 100644
+--- a/api/services/workflow/pipecat_engine_custom_tools.py
++++ b/api/services/workflow/pipecat_engine_custom_tools.py
+@@ -670,7 +670,8 @@ class CustomToolManager:
+                 except TransferResolutionError as e:
+                     validation_error_result = {
+                         "status": "failed",
+-                        "message": "I'm sorry, but I couldn't find a valid destination for this transfer.",
++                        "message": e.caller_message
++                        or "I'm sorry, but I couldn't find a valid destination for this transfer.",
+                         "action": "transfer_failed",
+                         "reason": e.reason,
+                     }
+diff --git a/api/services/workflow/tools/transfer_resolver.py b/api/services/workflow/tools/transfer_resolver.py
+index 902fb6d8..4b49a069 100644
+--- a/api/services/workflow/tools/transfer_resolver.py
++++ b/api/services/workflow/tools/transfer_resolver.py
+@@ -28,12 +28,18 @@ class ResolvedTransferConfig:
+ 
+ 
+ class TransferResolutionError(ValueError):
+-    """Raised when a transfer destination cannot be resolved safely."""
++    """Raised when a transfer destination cannot be resolved safely.
+ 
+-    def __init__(self, reason: str, message: str):
++    ``caller_message`` is set only when the resolver itself declined the
++    transfer and said what the caller should be told; every other failure is
++    technical and keeps the generic line.
++    """
++
++    def __init__(self, reason: str, message: str, caller_message: str | None = None):
+         super().__init__(message)
+         self.reason = reason
+         self.message = message
++        self.caller_message = caller_message
+ 
+ 
+ def _render_value(
+@@ -368,6 +374,22 @@ def _resolve_from_response(
+     config: dict[str, Any],
+     resolution_id: str,
+ ) -> ResolvedTransferConfig:
++    if response_data.get("status") == "declined":
++        # The resolver's system decided nobody should be rung (out of hours, no
++        # one on the roster, transfers switched off) and says what to tell the
++        # caller instead -- often a callback time only that system knows.
++        message = response_data.get("message")
++        if not isinstance(message, str) or not message.strip():
++            raise TransferResolutionError(
++                "invalid_resolver_response",
++                "A declined transfer must say why in message",
++            )
++        raise TransferResolutionError(
++            "declined",
++            "Transfer resolver declined the transfer",
++            caller_message=message.strip(),
++        )
++
+     transfer_context = response_data.get("transfer_context")
+     if not isinstance(transfer_context, dict):
+         raise TransferResolutionError(
+diff --git a/api/tests/test_transfer_resolver_declined.py b/api/tests/test_transfer_resolver_declined.py
+new file mode 100644
+index 00000000..0c392fcd
+--- /dev/null
++++ b/api/tests/test_transfer_resolver_declined.py
+@@ -0,0 +1,158 @@
++"""A transfer resolver may decline a transfer and say what the caller is told.
++
++The system behind a dynamic transfer often knows more than "no destination":
++nobody is on the desk until tomorrow morning, and a callback has been booked.
++It answers ``{"status": "declined", "message": ...}`` and the agent is handed
++those words instead of the generic "couldn't find a valid destination".
++"""
++
++from types import SimpleNamespace
++from unittest.mock import AsyncMock, Mock, patch
++
++import pytest
++
++from api.enums import ToolCategory, WorkflowRunMode
++from api.services.workflow.pipecat_engine_custom_tools import CustomToolManager
++from api.services.workflow.tools.transfer_resolver import (
++    TransferResolutionError,
++    resolve_transfer_config,
++)
++from api.tests.test_transfer_message_playback import RecordingEngine
++
++DECLINED = "Our team is not in right now. Someone will call you back tomorrow morning."
++
++CONFIG = {
++    "destination_source": "dynamic",
++    "destination": "",
++    "timeout": 30,
++    "resolver": {
++        "type": "http",
++        "url": "https://crm.example.com/resolve-transfer",
++        "timeout_ms": 3000,
++    },
++}
++
++
++def _tool():
++    return SimpleNamespace(
++        tool_uuid="transfer-tool-uuid",
++        name="Transfer Call",
++        description="Transfer the caller",
++        category=ToolCategory.TRANSFER_CALL.value,
++        definition={
++            "schema_version": 1,
++            "type": "transfer_call",
++            "messages": [],
++            "config": CONFIG,
++        },
++    )
++
++
++async def _resolve(answer: dict):
++    response = Mock()
++    response.status_code = 200
++    response.json.return_value = answer
++    with (
++        patch(
++            "api.services.workflow.tools.transfer_resolver.validate_user_configured_service_url"
++        ),
++        patch(
++            "api.services.workflow.tools.transfer_resolver.httpx.AsyncClient"
++        ) as client_class,
++    ):
++        client = AsyncMock()
++        client.request.return_value = response
++        client_class.return_value.__aenter__.return_value = client
++        return await resolve_transfer_config(
++            tool=_tool(),
++            config=CONFIG,
++            arguments={},
++            call_context_vars={},
++            gathered_context_vars={},
++            organization_id=1,
++            workflow_run_id=1,
++        )
++
++
++@pytest.mark.asyncio
++async def test_a_declined_transfer_carries_the_resolvers_words():
++    with pytest.raises(TransferResolutionError) as exc_info:
++        await _resolve({"status": "declined", "message": f"  {DECLINED}  "})
++
++    assert exc_info.value.reason == "declined"
++    assert exc_info.value.caller_message == DECLINED
++
++
++@pytest.mark.asyncio
++async def test_a_declined_transfer_must_say_why():
++    with pytest.raises(TransferResolutionError) as exc_info:
++        await _resolve({"status": "declined", "message": "  "})
++
++    assert exc_info.value.reason == "invalid_resolver_response"
++    assert exc_info.value.caller_message is None
++
++
++@pytest.mark.asyncio
++async def test_other_failures_keep_no_caller_words():
++    with pytest.raises(TransferResolutionError) as exc_info:
++        await _resolve({"transfer_context": {}})
++
++    assert exc_info.value.reason == "no_destination"
++    assert exc_info.value.caller_message is None
++
++
++async def _run_handler(error: TransferResolutionError) -> dict:
++    engine = RecordingEngine()
++    handler = CustomToolManager(engine)._create_transfer_call_handler(
++        _tool(), "transfer_call"
++    )
++    result_callback = AsyncMock()
++    params = SimpleNamespace(arguments={}, result_callback=result_callback)
++    workflow_run = SimpleNamespace(
++        mode=WorkflowRunMode.PLIVO.value, initial_context={}, gathered_context={}
++    )
++
++    with (
++        patch(
++            "api.services.workflow.pipecat_engine_custom_tools.db_client.get_workflow_run_by_id",
++            AsyncMock(return_value=workflow_run),
++        ),
++        patch(
++            "api.services.workflow.pipecat_engine_custom_tools.resolve_transfer_config",
++            AsyncMock(side_effect=error),
++        ),
++    ):
++        await handler(params)
++
++    result_callback.assert_awaited_once()
++    return result_callback.await_args.args[0]
++
++
++@pytest.mark.asyncio
++async def test_the_agent_is_handed_the_declined_words():
++    result = await _run_handler(
++        TransferResolutionError(
++            "declined",
++            "Transfer resolver declined the transfer",
++            caller_message=DECLINED,
++        )
++    )
++
++    assert result == {
++        "status": "transfer_failed",
++        "reason": "declined",
++        "message": DECLINED,
++    }
++
++
++@pytest.mark.asyncio
++async def test_a_technical_failure_keeps_the_generic_line():
++    result = await _run_handler(
++        TransferResolutionError("resolver_timeout", "Transfer resolver timed out")
++    )
++
++    assert result["reason"] == "resolver_timeout"
++    assert (
++        result["message"]
++        == "I'm sorry, but I couldn't find a valid destination for this transfer."
++    )
+-- 
+2.50.1 (Apple Git-155)
+
