@@ -11,7 +11,7 @@ never as edits inside a Dograh fork — so upgrading Dograh stays a checkable st
 
 ## Rules
 
-1. **At most 4 patches**, aiming for 0: each is sent upstream as a pull request and
+1. **As few patches as possible** (5 today), aiming for 0: each is sent upstream as a pull request and
    dropped once Dograh ships it.
 2. Each patch carries **its own tests** and only **adds** to stock files where possible
    (fewer edited lines → fewer conflicts on upgrade).
@@ -29,9 +29,11 @@ never as edits inside a Dograh fork — so upgrading Dograh stays a checkable st
 | P2 | Supervisor listen-in: `POST /api/v1/public/agent/runs/{run_id}/monitor` mints a single-use ticket; `WS /api/v1/telephony/monitor/{token}` streams the call (5 s chunks, as today) | Only the engine has the audio |
 | P3 | Per-caller inbound spam limit, off by default; `/api/v1/caller-protection` (settings, blocked list, block, unblock, events) | Must act before the call is answered |
 | P4 | Organization call limits set by its billing system: `/api/v1/call-limits` (GET; PUT `inbound_paused`, `concurrent_call_limit`). A paused organization's inbound calls are refused with stock's own quota message and hangup | LeadX holds the minutes, but the refusal must happen before the call is answered |
+| P5 | A transfer resolver may decline the transfer and say what the caller hears (e.g. nobody on the desk) | LeadX decides whom to ring; only the engine can refuse the transfer politely on the live call |
 
-Patch files are numbered 0001 (P1), 0002 (P3), 0003 (P2), 0004 (P4) — the order they were built in.
-That is the limit of 4: a fifth needs one of these sent upstream first.
+Patch files are numbered 0001 (P1), 0002 (P3), 0003 (P2), 0004 (P4), 0005 (P5) — the order they were built in.
+
+Setting up a server: see **SETUP.md**.
 
 ## Running it locally
 
